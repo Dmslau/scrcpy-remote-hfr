@@ -44,6 +44,7 @@ static BOOL lastWasLandscape = NO;
 static CVPixelBufferRef g_pendingPixelBuffer = NULL;
 static pthread_mutex_t g_pendingLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(int) g_pacerActive = 0;
+static _Atomic(int) g_immediateDrainScheduled = 0;
 static CMVideoFormatDescriptionRef g_cachedVideoInfo = NULL;
 static int g_cachedVideoInfoWidth = 0;
 static int g_cachedVideoInfoHeight = 0;
@@ -269,18 +270,18 @@ AVSampleBufferDisplayLayer *GetSampleBufferDisplayLayer(void)
 // Frame pacing for the hardware layer-render path
 //
 // Decoded frames are handed over from the decode thread through a single
-// "latest frame" slot and enqueued by a CADisplayLink at the display refresh
-// rate (up to 120Hz on ProMotion once CADisableMinimumFrameDurationOnPhone is
-// set in Info.plist). Compared with creating a CMSampleBuffer and enqueueing
-// directly on the decode thread for every frame, this:
-//   1. asks CoreAnimation for the highest refresh rate via
-//      preferredFrameRateRange (without it ProMotion stays at 60Hz);
-//   2. presents at most one frame per vsync, so a network/decode burst cannot
-//      overflow the layer queue and frames are paced evenly instead of
-//      "DisplayImmediately" jitter;
-//   3. never blocks the decode/demux thread on sample-buffer creation. If the
-//      layer queue is briefly full, the newest frame stays in the slot and the
-//      next vsync picks it up; older undisplayed frames are simply replaced.
+// "latest frame" slot and rendered on the main thread (up to 120Hz on ProMotion
+// once CADisableMinimumFrameDurationOnPhone is set in Info.plist). The display
+// link requests the highest refresh rate via preferredFrameRateRange; a frame
+// also schedules an immediate main-thread drain so it does not always have to
+// wait for the next vsync callback. This:
+//   1. asks CoreAnimation for the highest refresh rate (without it ProMotion
+//      stays at 60Hz);
+//   2. never blocks the decode/demux thread on UIKit/sample-buffer work. If
+//      the layer queue is briefly full, the newest frame stays in the slot and
+//      the display link picks it up; older undisplayed frames are overwritten;
+//   3. keeps rendering serialized on the main thread, avoiding the old
+//      decode-thread overflow/jitter path while reducing one vsync of wait.
 void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
 
 @interface ScrcpyFramePacer : NSObject
@@ -397,8 +398,39 @@ void ScrcpyStopFramePacer(void) {
     }
 }
 
+static void DrainPendingFrameImmediatelyOnMain(void) {
+    // Clear the coalescing flag before consuming the slot: a frame submitted
+    // during this drain can then schedule another pass instead of being lost.
+    atomic_store(&g_immediateDrainScheduled, 0);
+
+    CVPixelBufferRef pixelBuffer = NULL;
+    pthread_mutex_lock(&g_pendingLock);
+    if (g_pendingPixelBuffer != NULL) {
+        pixelBuffer = g_pendingPixelBuffer;
+        g_pendingPixelBuffer = NULL;
+    }
+    pthread_mutex_unlock(&g_pendingLock);
+
+    if (pixelBuffer != NULL) {
+        RenderPixelBufferFrame(pixelBuffer);
+        CFRelease(pixelBuffer);
+    }
+}
+
+static void ScheduleImmediateFrameDrain(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_immediateDrainScheduled, &expected, 1)) {
+        return; // a drain is already queued
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DrainPendingFrameImmediatelyOnMain();
+    });
+}
+
 // Called on the decode thread for every hardware-decoded frame (layer-render
-// mode). Only stores the newest pixel buffer; the display link does the rest.
+// mode). Stores the newest pixel buffer and asks the main thread to drain it
+// without waiting for the next CADisplayLink tick; the display link remains a
+// fallback and keeps ProMotion at its highest refresh rate.
 static void SubmitPixelBufferForLayerRender(CVPixelBufferRef pixelBuffer) {
     if (pixelBuffer == NULL) {
         return;
@@ -414,6 +446,7 @@ static void SubmitPixelBufferForLayerRender(CVPixelBufferRef pixelBuffer) {
     }
 
     ScheduleFramePacerStart();
+    ScheduleImmediateFrameDrain();
 }
 
 void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer) {

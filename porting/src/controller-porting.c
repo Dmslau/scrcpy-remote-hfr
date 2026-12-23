@@ -22,6 +22,36 @@
 struct sc_screen *
 sc_screen_current_screen(struct sc_screen *screen);
 
+// If a touch-move for the same pointer is already waiting in the control
+// queue, overwrite it in place instead of piling up another move. This keeps
+// the newest coordinate for the next socket write without increasing latency
+// when the ADB link briefly backs up.
+static bool sc_coalesce_queued_touch_move(struct sc_controller *controller,
+                                          const struct sc_control_msg *msg) {
+    if (msg->type != SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+            || msg->inject_touch_event.action != AMOTION_EVENT_ACTION_MOVE) {
+        return false;
+    }
+
+    bool replaced = false;
+    sc_mutex_lock(&controller->mutex);
+    size_t size = sc_vecdeque_size(&controller->queue);
+    for (size_t i = size; i > 0; --i) {
+        size_t index = (controller->queue.origin + i - 1) % controller->queue.cap;
+        struct sc_control_msg *queued = &controller->queue.data[index];
+        if (queued->type == SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+                && queued->inject_touch_event.action == AMOTION_EVENT_ACTION_MOVE
+                && queued->inject_touch_event.pointer_id
+                        == msg->inject_touch_event.pointer_id) {
+            *queued = *msg;
+            replaced = true;
+            break;
+        }
+    }
+    sc_mutex_unlock(&controller->mutex);
+    return replaced;
+}
+
 // Fix negative point values and larger than screen size
 bool sc_controller_push_msg(struct sc_controller *controller,
                             struct sc_control_msg *msg) {
@@ -48,5 +78,9 @@ bool sc_controller_push_msg(struct sc_controller *controller,
         }
     }
     
+    if (sc_coalesce_queued_touch_move(controller, msg)) {
+        return true;
+    }
+
     return sc_controller_push_msg_hijack(controller, msg);
 }
