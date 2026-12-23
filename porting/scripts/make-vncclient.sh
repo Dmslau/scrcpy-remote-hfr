@@ -1,0 +1,45 @@
+#!/bin/bash
+
+set -e;
+set -x;
+
+porting_root=$(pwd);
+output_dir=$(cd "$output_dir" && pwd);
+vncclient_source=$(cd "../external/" && pwd)/libvncserver;
+
+[[ -d "$vncclient_source" ]] || {
+  echo "❌ ERROR: Cannot find libvncserver source at $vncclient_source";
+  echo "- Please make sure you have executed 'git submodule update --init --recursive' before running this script.";
+  exit 1;
+}
+
+# Extract target and platform
+# shellcheck disable=SC2154
+target_name=$(echo "$target" | cut -d: -f1);
+platform=$(echo "$target" | cut -d: -f2);
+
+echo "Compiling target $target_name for vncclinet ..";
+target_dir="$output_dir/$target_name";
+[[ ! -d "$target_dir" ]] && mkdir -pv "$target_dir";
+target_dir=$(cd "$target_dir" && pwd);
+
+cd "$vncclient_source" || exit;
+
+[[ -d build ]] && rm -rfv build;
+mkdir -pv build;
+cd build || exit;
+
+cp -av "$porting_root/cmake/CMakeLists.vncserver.txt" "$vncclient_source/CMakeLists.txt";
+cmake -DCMAKE_BUILD_TYPE=Debug .. -DCMAKE_TOOLCHAIN_FILE="$porting_root/../ios-cmake/ios.toolchain.cmake" \
+  -DPLATFORM="$platform" -DWITH_OPENSSL=ON -DWITH_GNUTLS=OFF \
+  -DOPENSSL_INCLUDE_DIR="$output_dir/include" \
+  -DOPENSSL_SSL_LIBRARY="$target_dir/libssl.a" \
+  -DOPENSSL_CRYPTO_LIBRARY="$target_dir/libcrypto.a";
+
+cmake --build . --target vncclient;
+
+cp -av rfb "$output_dir/include/";
+cp -av "$vncclient_source/rfb" "$output_dir/include/";
+cp -av libvncclient.a "$target_dir/";
+
+echo "✅ Done.";

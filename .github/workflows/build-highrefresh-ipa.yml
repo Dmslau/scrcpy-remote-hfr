@@ -1,0 +1,111 @@
+name: Build High-Refresh IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner label'
+        required: false
+        default: 'macos-latest'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 360
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Restore built static libraries
+        uses: actions/cache/restore@v4
+        with:
+          path: porting/libs
+          key: ios-device-libs-v2-${{ github.run_id }}
+          restore-keys: |
+            ios-device-libs-v2-
+
+      - name: Install build tools (protoc 28.3, gas-preprocessor)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" \
+            https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-osx-universal_binary.zip
+          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc-dir"
+          echo "$RUNNER_TEMP/protoc-dir/bin" >> "$GITHUB_PATH"
+          curl -fsSL -o "$RUNNER_TEMP/bin/gas-preprocessor.pl" \
+            https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/master/gas-preprocessor.pl
+          chmod +x "$RUNNER_TEMP/bin/gas-preprocessor.pl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc-dir/bin/protoc" --version
+          perl -c "$RUNNER_TEMP/bin/gas-preprocessor.pl"
+          # CMake 4.x refuses CMakeLists that require < 3.5; pin 3.31 (Xcode 16 aware).
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz
+          mkdir -p "$RUNNER_TEMP/cmake-pkg"
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP/cmake-pkg"
+          echo "$RUNNER_TEMP/cmake-pkg/cmake-3.31.6-macos-universal/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cmake-pkg/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake" --version
+          xcodebuild -version
+
+      - name: Install host pkg-config dependencies
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install brotli lz4 pcre2 pkgconf googletest
+          export PATH="$(brew --prefix)/bin:$PATH"
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+          pkgconf --modversion liblz4 libzstd libbrotlienc libpcre2-8
+
+      - name: Build libraries + app + IPA
+        run: |
+          export PATH="$RUNNER_TEMP/cmake-pkg/cmake-3.31.6-macos-universal/CMake.app/Contents/bin:$RUNNER_TEMP/protoc-dir/bin:$RUNNER_TEMP/bin:$PATH"
+          which cmake && cmake --version | head -1
+          which protoc && protoc --version
+          bash scripts/build-highrefresh-ipa.sh
+
+      - name: Save built static libraries
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: porting/libs
+          key: ios-device-libs-v2-${{ github.run_id }}
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scrcpy-Remote-HighRefresh-unsigned
+          path: build/ipa/Scrcpy-Remote-HighRefresh-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hfr-build-${{ github.run_number }}
+          name: Scrcpy Remote High-Refresh build ${{ github.run_number }}
+          files: build/ipa/Scrcpy-Remote-HighRefresh-unsigned.ipa
+          body: |
+            Unsigned IPA built from `${{ github.sha }}`.
+
+            High-refresh / frame-pacing changes:
+            - `CADisableMinimumFrameDurationOnPhone` enabled in Info.plist
+            - Hardware layer-render path paced by `CADisplayLink` at the display's max refresh rate (up to 120Hz on ProMotion) instead of the SDL/Metal main-thread render loop
+            - SDL per-frame render bypassed in layer-render mode (no more single-slot frame buffer overwrite)
+            - Cached `CMVideoFormatDescription` instead of recreating it per frame
+
+            Install via your own signing method (e.g. TrollStore / AltStore / sideload with your certificate).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
