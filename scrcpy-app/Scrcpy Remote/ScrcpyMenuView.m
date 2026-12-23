@@ -377,7 +377,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     actionsTapGesture.numberOfTapsRequired = 1;
     actionsTapGesture.cancelsTouchesInView = YES;
     [self.actionsButton addGestureRecognizer:actionsTapGesture];
-    NSLog(@"🎯 [ScrcpyMenuView] Added TapGesture to Actions button");
+    LOG_POSITION(@"🎯 Added TapGesture to Actions button");
 
     [self.menuView addSubview:self.actionsButton];
 
@@ -698,13 +698,13 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 }
 
 - (void)actionsButtonTapped:(UIButton *)sender {
-    NSLog(@"🚀 [ScrcpyMenuView] Actions button tapped");
+    LOG_POSITION(@"🚀 Actions button tapped");
     SDL_StopTextInput(SDL_GetKeyboardFocus());
     [self showActionsMenu];
 }
 
 - (void)actionsButtonTappedViaGesture:(UITapGestureRecognizer *)gesture {
-    NSLog(@"🎯🎯🎯 [ScrcpyMenuView] actionsButtonTappedViaGesture called - GESTURE WORKING!");
+    LOG_POSITION(@"🎯🎯🎯 actionsButtonTappedViaGesture called - GESTURE WORKING!");
 
     UIView *targetView = gesture.view;
     [UIView animateWithDuration:0.1 animations:^{
@@ -719,7 +719,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     SDL_StopTextInput(SDL_GetKeyboardFocus());
 
-    NSLog(@"🎯🎯🎯 [ScrcpyMenuView] About to call showActionsMenu via gesture");
+    LOG_POSITION(@"🎯🎯🎯 About to call showActionsMenu via gesture");
     [self showActionsMenu];
 }
 

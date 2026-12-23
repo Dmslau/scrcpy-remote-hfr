@@ -12,8 +12,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Logging macro
+// Logging macro (debug builds only; avoids log-file I/O during layout/rotation)
+#ifdef DEBUG
 #define LOG_POSITION(fmt, ...) NSLog(@"[ScrcpyMenuView] " fmt, ##__VA_ARGS__)
+#else
+#define LOG_POSITION(fmt, ...) do { } while (0)
+#endif
 
 // Zoom scale constants
 #define kMinZoomScale   1.0

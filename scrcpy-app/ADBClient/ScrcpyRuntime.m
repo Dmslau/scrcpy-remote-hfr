@@ -43,11 +43,20 @@ static BOOL lastWasLandscape = NO;
 // section below ScrcpyFramePacer for the full rationale).
 static CVPixelBufferRef g_pendingPixelBuffer = NULL;
 static pthread_mutex_t g_pendingLock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(int) g_hasPendingFrame = 0;
 static _Atomic(int) g_pacerActive = 0;
 static _Atomic(int) g_immediateDrainScheduled = 0;
 static CMVideoFormatDescriptionRef g_cachedVideoInfo = NULL;
 static int g_cachedVideoInfoWidth = 0;
 static int g_cachedVideoInfoHeight = 0;
+
+// Display layer and render-queue state. UI/layout stays on the main thread;
+// sample-buffer creation and enqueue are serialized on g_renderQueue.
+static AVSampleBufferDisplayLayer *g_displayLayer = nil;
+static pthread_mutex_t g_displayLayerLock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(int) g_layerCreationScheduled = 0;
+static _Atomic(int) g_orientationSeenWidth = 0;
+static _Atomic(int) g_orientationSeenHeight = 0;
 
 // Notification name for remote orientation change
 NSString * const ScrcpyRemoteOrientationChangedNotification = @"ScrcpyRemoteOrientationChangedNotification";
@@ -131,6 +140,8 @@ void SetScrcpyFollowRemoteOrientation(BOOL enabled) {
     lastFrameWidth = 0;
     lastFrameHeight = 0;
     lastWasLandscape = NO;
+    atomic_store(&g_orientationSeenWidth, 0);
+    atomic_store(&g_orientationSeenHeight, 0);
     NSLog(@"📱 [ScrcpyRuntime] Follow remote orientation: %@", enabled ? @"YES" : @"NO");
 }
 
@@ -139,12 +150,15 @@ void ResetScrcpyOrientationTracking(void) {
     lastFrameWidth = 0;
     lastFrameHeight = 0;
     lastWasLandscape = NO;
-    // Drop any frame still waiting for the next vsync.
+    atomic_store(&g_orientationSeenWidth, 0);
+    atomic_store(&g_orientationSeenHeight, 0);
+    // Drop any frame still waiting for the next render pass.
     pthread_mutex_lock(&g_pendingLock);
     if (g_pendingPixelBuffer != NULL) {
         CFRelease(g_pendingPixelBuffer);
         g_pendingPixelBuffer = NULL;
     }
+    atomic_store(&g_hasPendingFrame, 0);
     pthread_mutex_unlock(&g_pendingLock);
     NSLog(@"📱 [ScrcpyRuntime] Orientation tracking state reset");
 }
@@ -224,65 +238,98 @@ float ScrcpyAudioVolumeScale(float update_scale)
     return volume_scale;
 }
 
-AVSampleBufferDisplayLayer *GetSampleBufferDisplayLayer(void)
-{
-    @autoreleasepool {
-        static AVSampleBufferDisplayLayer *displayLayer = nil;
-        if (displayLayer != nil && displayLayer.superlayer != nil) {
-            return displayLayer;
-        }
+static dispatch_queue_t GetRenderQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        queue = dispatch_queue_create("com.scrcpy.render", attr);
+    });
+    return queue;
+}
 
-        void (^createLayer)(void) = ^{
-            @autoreleasepool {
-                [displayLayer removeFromSuperlayer];
-                displayLayer = [AVSampleBufferDisplayLayer layer];
-                displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+static AVSampleBufferDisplayLayer *GetDisplayLayerSnapshot(void) {
+    AVSampleBufferDisplayLayer *layer = nil;
+    pthread_mutex_lock(&g_displayLayerLock);
+    layer = g_displayLayer;
+    pthread_mutex_unlock(&g_displayLayerLock);
+    return layer;
+}
 
-                UIWindow *sdlWindow = GetCurrentWindowScene().keyWindow;
+static void ScheduleImmediateFrameDrain(void);
 
-                // Skip when no SDL window found
-                if (sdlWindow == nil) {
-                    return;
-                }
-
-                displayLayer.frame = sdlWindow.rootViewController.view.bounds;
-                [sdlWindow.rootViewController.view.layer addSublayer:displayLayer];
-                sdlWindow.rootViewController.view.backgroundColor = UIColor.blackColor;
-                // sometimes failed to set background color, so we append to next runloop
-                displayLayer.backgroundColor = UIColor.blackColor.CGColor;
-            }
-        };
-
-        // Called from the CADisplayLink tick (main thread) as well as from the
-        // decode thread; dispatch_sync to the main queue from the main thread
-        // would deadlock, so run the block inline there.
-        if ([NSThread isMainThread]) {
-            createLayer();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), createLayer);
-        }
-
-        return displayLayer;
+// Main thread only: create or replace the display layer installed on the SDL
+// view. The render queue only reads the retained snapshot under the lock.
+static void EnsureDisplayLayerOnMain(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            EnsureDisplayLayerOnMain();
+        });
+        return;
     }
+    if (!atomic_load(&g_pacerActive)) {
+        return; // session ended before this queued creation ran
+    }
+
+    AVSampleBufferDisplayLayer *existing = GetDisplayLayerSnapshot();
+    if (existing != nil && existing.superlayer != nil) {
+        return;
+    }
+
+    UIWindow *sdlWindow = GetCurrentWindowScene().keyWindow;
+    if (sdlWindow == nil) {
+        return;
+    }
+
+    AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer layer];
+    layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    layer.frame = sdlWindow.rootViewController.view.bounds;
+    [sdlWindow.rootViewController.view.layer addSublayer:layer];
+    sdlWindow.rootViewController.view.backgroundColor = UIColor.blackColor;
+    layer.backgroundColor = UIColor.blackColor.CGColor;
+
+    AVSampleBufferDisplayLayer *oldLayer = nil;
+    pthread_mutex_lock(&g_displayLayerLock);
+    oldLayer = g_displayLayer;
+    g_displayLayer = layer;
+    pthread_mutex_unlock(&g_displayLayerLock);
+    [oldLayer removeFromSuperlayer];
+
+    // A frame may have arrived before the window/layer existed; retry it now.
+    ScheduleImmediateFrameDrain();
+}
+
+static void ScheduleDisplayLayerCreationOnMain(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_layerCreationScheduled, &expected, 1)) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&g_layerCreationScheduled, 0);
+        EnsureDisplayLayerOnMain();
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Frame pacing for the hardware layer-render path
 //
 // Decoded frames are handed over from the decode thread through a single
-// "latest frame" slot and rendered on the main thread (up to 120Hz on ProMotion
-// once CADisableMinimumFrameDurationOnPhone is set in Info.plist). The display
-// link requests the highest refresh rate via preferredFrameRateRange; a frame
-// also schedules an immediate main-thread drain so it does not always have to
-// wait for the next vsync callback. This:
+// "latest frame" slot and rendered on a dedicated serial queue (up to 120Hz on
+// ProMotion once CADisableMinimumFrameDurationOnPhone is set in Info.plist).
+// The display link requests the highest refresh rate via preferredFrameRateRange
+// and acts as a vsync fallback; a frame also schedules an immediate render-queue
+// pass so it does not always have to wait for the next vsync callback. This:
 //   1. asks CoreAnimation for the highest refresh rate (without it ProMotion
 //      stays at 60Hz);
-//   2. never blocks the decode/demux thread on UIKit/sample-buffer work. If
-//      the layer queue is briefly full, the newest frame stays in the slot and
-//      the display link picks it up; older undisplayed frames are overwritten;
-//   3. keeps rendering serialized on the main thread, avoiding the old
-//      decode-thread overflow/jitter path while reducing one vsync of wait.
-void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
+//   2. never blocks the decode/demux thread or the main UIKit thread on
+//      sample-buffer creation/enqueue. If the layer is briefly full, the
+//      immediate pass leaves the newest frame in the slot for the next tick;
+//   3. serializes all layer operations on g_renderQueue, keeping UI/layout on
+//      the main thread and avoiding the old overflow/jitter path.
+static void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer,
+                                   AVSampleBufferDisplayLayer *displayLayer);
+static void RenderPendingFrameOnRenderQueue(BOOL allowDrop);
 
 @interface ScrcpyFramePacer : NSObject
 @end
@@ -317,22 +364,14 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
 - (void)tick:(CADisplayLink *)link {
     (void)link;
 
-    CVPixelBufferRef pixelBuffer = NULL;
-    pthread_mutex_lock(&g_pendingLock);
-    if (g_pendingPixelBuffer != NULL) {
-        // Take ownership of the slot's reference.
-        pixelBuffer = g_pendingPixelBuffer;
-        g_pendingPixelBuffer = NULL;
+    if (!atomic_load(&g_hasPendingFrame)) {
+        return;
     }
-    pthread_mutex_unlock(&g_pendingLock);
-
-    if (pixelBuffer != NULL) {
-        RenderPixelBufferFrame(pixelBuffer);
-        CFRelease(pixelBuffer);
-    }
-    // Keep the display link alive for the whole session instead of stopping
-    // after ~1s idle. Restarting it on the first frame after idle could race
-    // with a frame sitting in the pending slot and added a startup delay.
+    // Vsync fallback: allowed to drop when the layer is still full, and
+    // drives the existing stall/recovery accounting.
+    dispatch_async(GetRenderQueue(), ^{
+        RenderPendingFrameOnRenderQueue(YES);
+    });
 }
 
 @end
@@ -389,7 +428,18 @@ void ScrcpyStopFramePacer(void) {
             CFRelease(g_pendingPixelBuffer);
             g_pendingPixelBuffer = NULL;
         }
+        atomic_store(&g_hasPendingFrame, 0);
         pthread_mutex_unlock(&g_pendingLock);
+
+        AVSampleBufferDisplayLayer *oldLayer = nil;
+        pthread_mutex_lock(&g_displayLayerLock);
+        oldLayer = g_displayLayer;
+        g_displayLayer = nil;
+        pthread_mutex_unlock(&g_displayLayerLock);
+        [oldLayer removeFromSuperlayer];
+
+        atomic_store(&g_orientationSeenWidth, 0);
+        atomic_store(&g_orientationSeenHeight, 0);
     };
     if ([NSThread isMainThread]) {
         stopBlock();
@@ -398,23 +448,42 @@ void ScrcpyStopFramePacer(void) {
     }
 }
 
-static void DrainPendingFrameImmediatelyOnMain(void) {
-    // Clear the coalescing flag before consuming the slot: a frame submitted
-    // during this drain can then schedule another pass instead of being lost.
+// Render-queue entry point. When allowDrop is NO (immediate drain), a busy
+// layer leaves the newest frame in the pending slot for the next display-link
+// tick instead of discarding it. The tick path sets allowDrop=YES and keeps
+// the existing drop/stall accounting.
+static void RenderPendingFrameOnRenderQueue(BOOL allowDrop) {
+    @autoreleasepool {
+        AVSampleBufferDisplayLayer *displayLayer = GetDisplayLayerSnapshot();
+        if (displayLayer == nil) {
+            ScheduleDisplayLayerCreationOnMain();
+            return; // keep the pending frame; layer creation will retry it
+        }
+        if (!allowDrop && !displayLayer.isReadyForMoreMediaData) {
+            return; // leave newest frame for the vsync fallback
+        }
+
+        CVPixelBufferRef pixelBuffer = NULL;
+        pthread_mutex_lock(&g_pendingLock);
+        if (g_pendingPixelBuffer != NULL) {
+            pixelBuffer = g_pendingPixelBuffer;
+            g_pendingPixelBuffer = NULL;
+            atomic_store(&g_hasPendingFrame, 0);
+        }
+        pthread_mutex_unlock(&g_pendingLock);
+
+        if (pixelBuffer != NULL) {
+            RenderPixelBufferFrame(pixelBuffer, displayLayer);
+            CFRelease(pixelBuffer);
+        }
+    }
+}
+
+static void DrainPendingFrameImmediatelyOnRenderQueue(void) {
+    // Clear the coalescing flag before consuming/checking the slot: a frame
+    // submitted during this pass can then schedule another pass.
     atomic_store(&g_immediateDrainScheduled, 0);
-
-    CVPixelBufferRef pixelBuffer = NULL;
-    pthread_mutex_lock(&g_pendingLock);
-    if (g_pendingPixelBuffer != NULL) {
-        pixelBuffer = g_pendingPixelBuffer;
-        g_pendingPixelBuffer = NULL;
-    }
-    pthread_mutex_unlock(&g_pendingLock);
-
-    if (pixelBuffer != NULL) {
-        RenderPixelBufferFrame(pixelBuffer);
-        CFRelease(pixelBuffer);
-    }
+    RenderPendingFrameOnRenderQueue(NO);
 }
 
 static void ScheduleImmediateFrameDrain(void) {
@@ -422,13 +491,13 @@ static void ScheduleImmediateFrameDrain(void) {
     if (!atomic_compare_exchange_strong(&g_immediateDrainScheduled, &expected, 1)) {
         return; // a drain is already queued
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        DrainPendingFrameImmediatelyOnMain();
+    dispatch_async(GetRenderQueue(), ^{
+        DrainPendingFrameImmediatelyOnRenderQueue();
     });
 }
 
 // Called on the decode thread for every hardware-decoded frame (layer-render
-// mode). Stores the newest pixel buffer and asks the main thread to drain it
+// mode). Stores the newest pixel buffer and schedules a render-queue pass
 // without waiting for the next CADisplayLink tick; the display link remains a
 // fallback and keeps ProMotion at its highest refresh rate.
 static void SubmitPixelBufferForLayerRender(CVPixelBufferRef pixelBuffer) {
@@ -440,6 +509,7 @@ static void SubmitPixelBufferForLayerRender(CVPixelBufferRef pixelBuffer) {
     pthread_mutex_lock(&g_pendingLock);
     CVPixelBufferRef old = g_pendingPixelBuffer;
     g_pendingPixelBuffer = pixelBuffer;
+    atomic_store(&g_hasPendingFrame, 1);
     pthread_mutex_unlock(&g_pendingLock);
     if (old != NULL) {
         CFRelease(old);
@@ -449,19 +519,24 @@ static void SubmitPixelBufferForLayerRender(CVPixelBufferRef pixelBuffer) {
     ScheduleImmediateFrameDrain();
 }
 
-void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer) {
+static void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer,
+                                   AVSampleBufferDisplayLayer *displayLayer) {
     @autoreleasepool {
-        if (pixelBuffer == NULL) { return; }
+        if (pixelBuffer == NULL || displayLayer == nil) { return; }
 
-        // Check for orientation change based on frame dimensions
+        // Check for orientation change based on frame dimensions. The actual
+        // tracking/notification state stays on the main thread; only notify it
+        // when the frame dimensions actually change.
         int frameWidth = (int)CVPixelBufferGetWidth(pixelBuffer);
         int frameHeight = (int)CVPixelBufferGetHeight(pixelBuffer);
-        CheckAndNotifyOrientationChange(frameWidth, frameHeight);
-
-        // Get rendering layer first to check its status
-        AVSampleBufferDisplayLayer *displayLayer = GetSampleBufferDisplayLayer();
-        if (!displayLayer) {
-            return;
+        int seenWidth = atomic_load(&g_orientationSeenWidth);
+        int seenHeight = atomic_load(&g_orientationSeenHeight);
+        if (frameWidth != seenWidth || frameHeight != seenHeight) {
+            atomic_store(&g_orientationSeenWidth, frameWidth);
+            atomic_store(&g_orientationSeenHeight, frameHeight);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CheckAndNotifyOrientationChange(frameWidth, frameHeight);
+            });
         }
 
         // Check 1: Handle render failure status
@@ -609,7 +684,7 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer) {
         CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
 
         // Rebuild the format description only when the resolution changes.
-        // RenderPixelBufferFrame runs on the main thread (display link), so a
+        // RenderPixelBufferFrame runs only on the serial render queue, so a
         // plain static cache is safe.
         if (g_cachedVideoInfo == NULL
                 || g_cachedVideoInfoWidth != frameWidth
