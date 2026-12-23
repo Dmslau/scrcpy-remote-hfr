@@ -288,7 +288,6 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
 
 @implementation ScrcpyFramePacer {
     CADisplayLink *_displayLink;
-    int _idleTicks;
 }
 
 - (void)start {
@@ -304,13 +303,14 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
     link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, maxFPS, maxFPS);
     [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     _displayLink = link;
-    _idleTicks = 0;
 }
 
 - (void)stop {
+    // Clear the active flag before invalidating so a frame arriving during
+    // teardown can schedule a fresh display link instead of being ignored.
+    atomic_store(&g_pacerActive, 0);
     [_displayLink invalidate];
     _displayLink = nil;
-    atomic_store(&g_pacerActive, 0);
 }
 
 - (void)tick:(CADisplayLink *)link {
@@ -326,22 +326,12 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
     pthread_mutex_unlock(&g_pendingLock);
 
     if (pixelBuffer != NULL) {
-        _idleTicks = 0;
         RenderPixelBufferFrame(pixelBuffer);
         CFRelease(pixelBuffer);
-        return;
     }
-
-    // No new frame: release the high refresh rate after ~1s of idleness so a
-    // disconnected or paused session does not hold the display at 120Hz.
-    _idleTicks++;
-    CGFloat maxFPS = (CGFloat)UIScreen.mainScreen.maximumFramesPerSecond;
-    if (maxFPS < 60.0) {
-        maxFPS = 60.0;
-    }
-    if (_idleTicks > (int)maxFPS + 10) {
-        [self stop];
-    }
+    // Keep the display link alive for the whole session instead of stopping
+    // after ~1s idle. Restarting it on the first frame after idle could race
+    // with a frame sitting in the pending slot and added a startup delay.
 }
 
 @end
@@ -349,17 +339,62 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer);
 // Main-thread only (set/used inside ScrcpyFramePacer).
 static ScrcpyFramePacer *g_framePacer = nil;
 
+static bool FramePacerHasPendingFrame(void) {
+    pthread_mutex_lock(&g_pendingLock);
+    bool has = g_pendingPixelBuffer != NULL;
+    pthread_mutex_unlock(&g_pendingLock);
+    return has;
+}
+
+// Main-thread only. Starts the display link if there is a frame to present.
+// If teardown cleared the pending slot before a queued start ran, release the
+// active flag again so no empty display link stays alive.
+static void StartFramePacerIfNeededOnMain(void) {
+    if (!FramePacerHasPendingFrame()) {
+        atomic_store(&g_pacerActive, 0);
+        // Re-check after clearing in case a decode frame arrived in between.
+        if (!FramePacerHasPendingFrame()) {
+            return;
+        }
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&g_pacerActive, &expected, 1)) {
+            return; // another start block was queued
+        }
+    }
+    if (g_framePacer == nil) {
+        g_framePacer = [[ScrcpyFramePacer alloc] init];
+    }
+    [g_framePacer start];
+}
+
 static void ScheduleFramePacerStart(void) {
     int expected = 0;
     if (!atomic_compare_exchange_strong(&g_pacerActive, &expected, 1)) {
         return; // already active or already scheduled
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_framePacer == nil) {
-            g_framePacer = [[ScrcpyFramePacer alloc] init];
-        }
-        [g_framePacer start];
+        StartFramePacerIfNeededOnMain();
     });
+}
+
+// Stop the frame pacer when the scrcpy session ends. Keeping it alive for the
+// whole connected session avoids the idle stop/restart race on the first new
+// frame; stopping it here still releases the high refresh rate on disconnect.
+void ScrcpyStopFramePacer(void) {
+    void (^stopBlock)(void) = ^{
+        [g_framePacer stop];
+        pthread_mutex_lock(&g_pendingLock);
+        if (g_pendingPixelBuffer != NULL) {
+            CFRelease(g_pendingPixelBuffer);
+            g_pendingPixelBuffer = NULL;
+        }
+        pthread_mutex_unlock(&g_pendingLock);
+    };
+    if ([NSThread isMainThread]) {
+        stopBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), stopBlock);
+    }
 }
 
 // Called on the decode thread for every hardware-decoded frame (layer-render

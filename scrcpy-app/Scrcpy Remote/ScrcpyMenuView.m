@@ -56,9 +56,10 @@ static const CGFloat kDefaultPositionRatioY = 0.8f;
 // Dynamic Island avoidance constants
 static const CGFloat kDynamicIslandWidth = 100.0f;
 
-@interface ScrcpyMenuView () <ScrcpyMenuMaskViewDelegate, ScrcpyMenuViewDelegate>
+@interface ScrcpyMenuView () <ScrcpyMenuMaskViewDelegate, ScrcpyMenuViewDelegate, UIGestureRecognizerDelegate>
 
 @property (nonatomic, strong) ScrcpyMenuMaskView *maskView;
+@property (nonatomic, strong) UITapGestureRecognizer *dismissTapGesture;
 
 @end
 
@@ -110,6 +111,9 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 }
 
 - (void)dealloc {
+    if (self.dismissTapGesture.view) {
+        [self.dismissTapGesture.view removeGestureRecognizer:self.dismissTapGesture];
+    }
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -416,7 +420,36 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     UITapGestureRecognizer *dismissTapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDismissTap:)];
     dismissTapGesture.cancelsTouchesInView = YES;
-    [[self activeWindow] addGestureRecognizer:dismissTapGesture];
+    dismissTapGesture.delegate = self;
+    // Only active while the menu is expanded; otherwise it would sit on the
+    // window and cancel every single-finger tap meant for the remote screen.
+    dismissTapGesture.enabled = NO;
+    self.dismissTapGesture = dismissTapGesture;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer != self.dismissTapGesture) {
+        return YES;
+    }
+    if (!self.isExpanded) {
+        return NO;
+    }
+    UIWindow *window = self.window ?: touch.view.window;
+    if (!window) {
+        return YES;
+    }
+    CGPoint location = [touch locationInView:window];
+    CGRect capsuleRect = [self.capsuleView convertRect:self.capsuleView.bounds toView:window];
+    if (CGRectContainsPoint(capsuleRect, location)) {
+        return NO;
+    }
+    if (self.menuView && !self.menuView.hidden && self.menuView.superview) {
+        CGRect menuRect = [self.menuView convertRect:self.menuView.bounds toView:window];
+        if (CGRectContainsPoint(menuRect, location)) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
@@ -535,6 +568,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     }
 
     self.isExpanded = !self.isExpanded;
+    self.dismissTapGesture.enabled = self.isExpanded;
 }
 
 - (void)updateMenuPosition {
@@ -782,6 +816,19 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.capsuleBackgroundView.alpha = kCapsuleAlphaIdle;
 
     [window addSubview:self];
+
+    // Attach the dismiss-tap recognizer to the current window (the menu may
+    // have been initialized before a window was available). Keep it disabled
+    // until the menu is actually expanded.
+    if (self.dismissTapGesture) {
+        if (self.dismissTapGesture.view && self.dismissTapGesture.view != window) {
+            [self.dismissTapGesture.view removeGestureRecognizer:self.dismissTapGesture];
+        }
+        if (self.dismissTapGesture.view != window) {
+            [window addGestureRecognizer:self.dismissTapGesture];
+        }
+        self.dismissTapGesture.enabled = self.isExpanded;
+    }
 }
 
 - (void)updateLayout {

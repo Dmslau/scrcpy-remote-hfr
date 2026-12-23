@@ -559,6 +559,7 @@ void ScrcpyTryResetVideo(void) {
     }
     
     scrcpy_main((int)startArgs.count, (char **)args);
+    ScrcpyStopFramePacer();
     SDL_SetiOSEventPump(false);
     
     // Remove SDL event filter to avoid blocking events

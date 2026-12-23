@@ -18,6 +18,7 @@ const char *ScrcpyCoreVersion(void);
 void SetScrcpyHardwareDecodingEnabled(BOOL enabled);
 void SetScrcpyFollowRemoteOrientation(BOOL enabled);
 void ResetScrcpyOrientationTracking(void);
+void ScrcpyStopFramePacer(void);
 
 // Get current remote orientation state (returns YES if landscape, NO if portrait or unknown)
 // Also returns frame dimensions via out parameters (pass NULL if not needed)
